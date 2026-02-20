@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Certificate & Private Key Extractor (.p12 / .pfx)</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      padding: 20px;
+    }
+    .expired { color: red; }
+    .thumbprint { font-family: monospace; }
+
+    .cert-item {
+      margin-bottom: 15px;
+      padding: 12px;
+      border: 1px solid #ccc;
+      border-radius: 6px;
+      background: #f9f9f9;
+    }
+
+    .has-key {
+      border: 2px solid green;
+      background: #f0fff0;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-weight: bold;
+      margin-left: 6px;
+    }
+
+    .leaf { background: #28a745; color: white; }
+    .intermediate { background: #ffc107; color: black; }
+    .root { background: #007bff; color: white; }
+
+    #searchBar {
+      margin: 15px 0;
+      padding: 6px;
+      width: 320px;
+    }
+
+    button {
+      margin-right: 8px;
+      margin-bottom: 10px;
+      padding: 6px 12px;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+
+    .primary-btn { background: #007BFF; color: white; }
+    .secondary-btn { background: #28A745; color: white; }
+    .danger-btn { background: #DC3545; color: white; }
+  </style>
+</head>
+<body>
+
+<h2>🔐 Certificate & Key Extractor (.p12 / .pfx)</h2>
+
+<label>Select File:</label>
+<input type="file" id="p12File" accept=".p12,.pfx"><br><br>
+
+<label>Password:</label>
+<input type="password" id="password"><br><br>
+
+<button class="primary-btn" onclick="extractCertificates()">Extract Certificates</button>
+<button class="secondary-btn" onclick="exportSelected()">Export Selected</button>
+<button class="danger-btn" onclick="clearAll()">Clear</button>
+
+<br>
+<input type="text" id="searchBar" placeholder="🔎 Search by CN, Issuer, or Thumbprint..." onkeyup="filterCerts()">
+
+<div id="certList"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/node-forge@1.3.1/dist/forge.min.js"></script>
+
+<script>
+let extractedCerts = [];
+
+function getCertType(cert) {
+  const subject = cert.subject.attributes.map(a => `${a.shortName}=${a.value}`).join(",");
+  const issuer = cert.issuer.attributes.map(a => `${a.shortName}=${a.value}`).join(",");
+
+  const basicConstraints = cert.getExtension("basicConstraints");
+  const isCA = basicConstraints && basicConstraints.cA === true;
+  const isSelfSigned = subject === issuer;
+
+  if (isCA && isSelfSigned) {
+    return { label: "Root CA", class: "root" };
+  } else if (isCA) {
+    return { label: "Intermediate CA", class: "intermediate" };
+  } else {
+    return { label: "Leaf Certificate", class: "leaf" };
+  }
+}
+
+function extractCertificates() {
+  const fileInput = document.getElementById("p12File");
+  const password = document.getElementById("password").value;
+  const certList = document.getElementById("certList");
+
+  certList.innerHTML = "";
+  extractedCerts = [];
+
+  if (!fileInput.files.length) {
+    alert("Please select a .p12 or .pfx file.");
+    return;
+  }
+
+  const reader = new FileReader();
+  reader.onload = function (e) {
+    try {
+      const p12Der = forge.util.createBuffer(e.target.result, "binary");
+      const p12Asn1 = forge.asn1.fromDer(p12Der);
+      const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, false, password);
+
+      const certBags = p12.getBags({ bagType: forge.pki.oids.certBag })[forge.pki.oids.certBag] || [];
+      const keyBags = [
+        ...(p12.getBags({ bagType: forge.pki.oids.keyBag })[forge.pki.oids.keyBag] || []),
+        ...(p12.getBags({ bagType: forge.pki.oids.pkcs8ShroudedKeyBag })[forge.pki.oids.pkcs8ShroudedKeyBag] || [])
+      ];
+
+      certBags.forEach((bag, index) => {
+        const cert = bag.cert;
+
+        const der = forge.asn1.toDer(forge.pki.certificateToAsn1(cert)).getBytes();
+        const thumbprint = forge.md.sha1.create().update(der).digest().toHex().toUpperCase().match(/.{2}/g).join(":");
+
+        const cn = cert.subject.getField("CN")?.value || "N/A";
+        const issuer = cert.issuer.getField("CN")?.value || "N/A";
+        const notAfter = cert.validity.notAfter;
+        const expired = new Date() > notAfter;
+
+        const certType = getCertType(cert);
+        const privateKey = keyBags[index]?.key || null;
+
+        extractedCerts.push({ cert, privateKey, thumbprint, cn, issuer });
+
+        const div = document.createElement("div");
+        div.className = "cert-item" + (privateKey ? " has-key" : "");
+
+        div.innerHTML = `
+          <input type="checkbox" data-index="${index}">
+          <strong>${cn}</strong>
+          <span class="badge ${certType.class}">${certType.label}</span><br><br>
+
+          Issuer: ${issuer}<br>
+          Expires: <span class="${expired ? "expired" : ""}">${notAfter}</span><br>
+          Thumbprint: <span class="thumbprint">${thumbprint}</span><br>
+
+          <button onclick="copyToClipboard('${thumbprint.replace(/:/g, "")}')">📋 Copy Thumbprint</button>
+        `;
+
+        certList.appendChild(div);
+      });
+    } catch (err) {
+      certList.innerHTML = "<p style='color:red'>❌ Invalid password or file.</p>";
+    }
+  };
+
+  reader.readAsBinaryString(fileInput.files[0]);
+}
+
+function exportSelected() {
+  document.querySelectorAll("input[type=checkbox]:checked").forEach(cb => {
+    const data = extractedCerts[cb.dataset.index];
+    const name = data.thumbprint.replace(/:/g, "");
+
+    downloadText(forge.pki.certificateToPem(data.cert), `${name}.txt`);
+
+    if (data.privateKey) {
+      const pkcs8 = forge.pki.wrapRsaPrivateKey(forge.pki.privateKeyToAsn1(data.privateKey));
+      const keyPem = forge.pem.encode({
+        type: "PRIVATE KEY",
+        body: forge.asn1.toDer(pkcs8).getBytes()
+      });
+      downloadText(keyPem, `${name}_key.txt`);
+    }
+  });
+}
+
+function downloadText(text, filename) {
+  const blob = new Blob([text], { type: "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+}
+
+function copyToClipboard(text) {
+  navigator.clipboard.writeText(text);
+}
+
+function filterCerts() {
+  const q = document.getElementById("searchBar").value.toLowerCase();
+  document.querySelectorAll(".cert-item").forEach((div, i) => {
+    const d = extractedCerts[i];
+    div.style.display = (d.cn + d.issuer + d.thumbprint).toLowerCase().includes(q) ? "" : "none";
+  });
+}
+
+function clearAll() {
+  document.getElementById("certList").innerHTML = "";
+  document.getElementById("p12File").value = "";
+  document.getElementById("password").value = "";
+  extractedCerts = [];
+}
+</script>
+
+</body>
+</html>
